@@ -3,6 +3,16 @@ from pydantic import BaseModel, Field
 from typing import Any, Tuple, Optional
 
 
+def relation_key(relation) -> str:
+    """efkg: JSON key of a (subject, predicate, object) triple, used in Graph.relation_sources."""
+    return json.dumps(list(relation), ensure_ascii=False)
+
+
+def merge_sources(target: dict[str, set[str]], key: str, ids) -> None:
+    """efkg: add chunk ids to target[key]."""
+    target.setdefault(key, set()).update(ids)
+
+
 # ~~~ DATA STRUCTURES ~~~
 class Graph(BaseModel):
     entities: set[str] = Field(
@@ -16,6 +26,13 @@ class Graph(BaseModel):
     edge_clusters: Optional[dict[str, set[str]]] = None
 
     entity_metadata: dict[str, set[str]] | None = None
+
+    # efkg: provenance. Ids of the input chunks each entity / relation was extracted from
+    # (only filled when generate() is called with pre-chunked input, `chunks=`). Carried through
+    # deduplication: merged entities / relations get the union of the ids.
+    # relation_sources is keyed by relation_key((subject, predicate, object)).
+    entity_sources: dict[str, set[str]] | None = None
+    relation_sources: dict[str, set[str]] | None = None
 
     @staticmethod
     def from_file(file_path: str) -> "Graph":

@@ -6,7 +6,7 @@ from kg_gen.steps._2_get_relations import get_relations
 from kg_gen.steps._3_deduplicate import run_deduplication, DeduplicateMethod
 from kg_gen.utils.chunk_text import chunk_text
 from kg_gen.utils.visualize_kg import visualize as visualize_kg
-from kg_gen.models import Graph
+from kg_gen.models import Graph, relation_key, merge_sources
 import dspy
 import json
 import os
@@ -154,7 +154,7 @@ class KGGen:
 
     def generate(
         self,
-        input_data: Union[str, List[Dict]],
+        input_data: Union[str, List[Dict], None] = None,
         model: str = None,
         api_key: str = None,
         api_base: str = None,
@@ -165,6 +165,7 @@ class KGGen:
         temperature: float = None,
         output_folder: Optional[str] = None,
         no_dspy: bool = False,
+        chunks: Optional[List[Dict[str, str]]] = None,
     ) -> Graph:
         """Generate a knowledge graph from input text or messages.
 
@@ -175,12 +176,18 @@ class KGGen:
             chunk_size: Max size of text chunks in characters to process
             context: Description of data context
             output_folder: Path to save partial progress
+            chunks: (efkg) pre-chunked input, a list of {"id": ..., "text": ...}. Each chunk is
+                processed on its own (entities, then relations), with no further chunking; input_data
+                and chunk_size are then ignored. The graph records, for every entity and relation,
+                the ids of the chunks it was extracted from (Graph.entity_sources / relation_sources).
 
         Returns:
             Graph: Generated knowledge graph
         """
 
         # Process input data
+        if chunks is not None:
+            input_data = ""  # efkg: pre-chunked input, see the chunks branch below
         is_conversation = isinstance(input_data, list)
         if is_conversation:
             # Extract text from messages
@@ -239,7 +246,30 @@ class KGGen:
                 )
                 return entities, relations
 
-        if not chunk_size:
+        entity_sources = None
+        relation_sources = None
+        if chunks is not None:
+            # efkg: one extraction per given chunk, provenance kept per chunk
+            entities = set()
+            relations = set()
+            entity_sources = {}
+            relation_sources = {}
+            with ThreadPoolExecutor() as executor:
+                future_to_id = {
+                    executor.submit(_process, chunk["text"], self.lm): chunk["id"]
+                    for chunk in chunks
+                }
+                for future in as_completed(future_to_id):
+                    chunk_id = future_to_id[future]
+                    chunk_entities, chunk_relations = future.result()
+                    chunk_relations = [tuple(r) for r in chunk_relations]
+                    entities.update(chunk_entities)
+                    relations.update(chunk_relations)
+                    for entity in chunk_entities:
+                        merge_sources(entity_sources, entity, [chunk_id])
+                    for relation in chunk_relations:
+                        merge_sources(relation_sources, relation_key(relation), [chunk_id])
+        elif not chunk_size:
             try:
                 entities, relations = _process(processed_input, self.lm)
             except Exception as e:
@@ -251,14 +281,14 @@ class KGGen:
                 else:
                     raise e
 
-        if chunk_size:
-            chunks = chunk_text(processed_input, chunk_size)
+        if chunks is None and chunk_size:
+            text_chunks = chunk_text(processed_input, chunk_size)
             entities = set()
             relations = set()
 
             with ThreadPoolExecutor() as executor:
                 future_to_chunk = {
-                    executor.submit(_process, chunk, self.lm): chunk for chunk in chunks
+                    executor.submit(_process, chunk, self.lm): chunk for chunk in text_chunks
                 }
 
                 for future in as_completed(future_to_chunk):
@@ -270,6 +300,8 @@ class KGGen:
             entities=entities,
             relations=relations,
             edges={relation[1] for relation in relations},
+            entity_sources=entity_sources,
+            relation_sources=relation_sources,
         )
 
         if deduplication_method:
@@ -323,12 +355,18 @@ class KGGen:
         all_relations = set()
         all_edges = set()
         all_entity_metadata: dict[str, set[str]] = {}
+        all_entity_sources: dict[str, set[str]] = {}
+        all_relation_sources: dict[str, set[str]] = {}
 
         # Combine all graphs
         for graph in graphs:
             all_entities.update(graph.entities)
             all_relations.update(graph.relations)
             all_edges.update(graph.edges)
+            for key, ids in (graph.entity_sources or {}).items():  # efkg
+                merge_sources(all_entity_sources, key, ids)
+            for key, ids in (graph.relation_sources or {}).items():  # efkg
+                merge_sources(all_relation_sources, key, ids)
             if graph.entity_metadata:
                 for entity, metadata_set in graph.entity_metadata.items():
                     if entity in all_entity_metadata:
@@ -342,6 +380,8 @@ class KGGen:
             relations=all_relations,
             edges=all_edges,
             entity_metadata=all_entity_metadata if all_entity_metadata else None,
+            entity_sources=all_entity_sources or None,
+            relation_sources=all_relation_sources or None,
         )
 
     @staticmethod
@@ -460,6 +500,13 @@ class KGGen:
             if graph.edge_clusters
             else None,
             "entity_metadata": graph.entity_metadata,
+            # efkg: provenance (chunk ids)
+            "entity_sources": {k: sorted(v) for k, v in graph.entity_sources.items()}
+            if graph.entity_sources
+            else None,
+            "relation_sources": {k: sorted(v) for k, v in graph.relation_sources.items()}
+            if graph.relation_sources
+            else None,
         }
 
         with open(output_path, "w") as f:

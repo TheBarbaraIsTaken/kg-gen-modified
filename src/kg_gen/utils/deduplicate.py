@@ -1,5 +1,6 @@
+import json
 import unicodedata
-from kg_gen.models import Graph
+from kg_gen.models import Graph, relation_key, merge_sources
 from semhash import SemHash
 import inflect
 
@@ -165,9 +166,30 @@ def run_semhash_deduplication(
             else:
                 new_entity_metadata[deduped_entity] = metadata_set.copy()
 
+    # efkg: carry provenance (chunk ids) to the deduplicated names; merged items get the union
+    new_entity_sources: dict[str, set[str]] | None = None
+    if graph.entity_sources:
+        new_entity_sources = {}
+        for original_entity, ids in graph.entity_sources.items():
+            if original_entity in entities_dedup.original_map:
+                deduped_entity = entities_dedup.items_map[
+                    entities_dedup.original_map[original_entity]
+                ]
+            else:
+                deduped_entity = original_entity
+            merge_sources(new_entity_sources, deduped_entity, ids)
+    new_relation_sources: dict[str, set[str]] | None = None
+    if graph.relation_sources:
+        new_relation_sources = {}
+        for key, ids in graph.relation_sources.items():
+            new_key = relation_key(_get_relation(json.loads(key)))
+            merge_sources(new_relation_sources, new_key, ids)
+
     return Graph(
         entities=new_entities,
         edges=new_edges,
         relations=new_relations,
         entity_metadata=new_entity_metadata,
+        entity_sources=new_entity_sources,
+        relation_sources=new_relation_sources,
     )

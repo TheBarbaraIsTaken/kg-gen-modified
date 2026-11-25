@@ -2,7 +2,8 @@ from typing import List
 from scipy.spatial.distance import cdist
 from concurrent.futures import ThreadPoolExecutor
 import dspy
-from kg_gen.models import Graph
+from kg_gen.models import Graph, relation_key, merge_sources
+import json
 import logging
 from sklearn.metrics.pairwise import cosine_similarity
 from rank_bm25 import BM25Okapi
@@ -308,6 +309,24 @@ class LLMDeduplicate:
         # Update relations based on clusters
         relations: set[tuple[str, str, str]] = set()
 
+        def _map_relation(s, p, o):  # efkg: same lookup as below, reused for provenance
+            if s not in entities:
+                for rep, cluster in entity_clusters.items():
+                    if s in cluster:
+                        s = rep
+                        break
+            if p not in edges:
+                for rep, cluster in edge_clusters.items():
+                    if p in cluster:
+                        p = rep
+                        break
+            if o not in entities:
+                for rep, cluster in entity_clusters.items():
+                    if o in cluster:
+                        o = rep
+                        break
+            return (s, p, o)
+
         for s, p, o in self.graph.relations:
             # Look up subject in entity clusters
             if s not in entities:
@@ -349,6 +368,24 @@ class LLMDeduplicate:
                 else:
                     new_entity_metadata[deduped_entity] = metadata_set.copy()
 
+        # efkg: carry provenance (chunk ids) to the deduplicated names; merged items get the union
+        new_entity_sources: dict[str, set[str]] | None = None
+        if self.graph.entity_sources:
+            new_entity_sources = {}
+            for original_entity, ids in self.graph.entity_sources.items():
+                deduped_entity = original_entity
+                if original_entity not in entities:
+                    for rep, cluster in entity_clusters.items():
+                        if original_entity in cluster:
+                            deduped_entity = rep
+                            break
+                merge_sources(new_entity_sources, deduped_entity, ids)
+        new_relation_sources: dict[str, set[str]] | None = None
+        if self.graph.relation_sources:
+            new_relation_sources = {}
+            for key, ids in self.graph.relation_sources.items():
+                merge_sources(new_relation_sources, relation_key(_map_relation(*json.loads(key))), ids)
+
         # Create new Graph instance with deduplicated data
         deduped_graph = Graph(
             entities=entities,
@@ -357,6 +394,8 @@ class LLMDeduplicate:
             entity_clusters=entity_clusters,
             edge_clusters=edge_clusters,
             entity_metadata=new_entity_metadata,
+            entity_sources=new_entity_sources,
+            relation_sources=new_relation_sources,
         )
 
         return deduped_graph
