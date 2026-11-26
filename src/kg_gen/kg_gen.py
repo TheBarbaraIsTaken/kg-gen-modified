@@ -166,6 +166,7 @@ class KGGen:
         output_folder: Optional[str] = None,
         no_dspy: bool = False,
         chunks: Optional[List[Dict[str, str]]] = None,
+        max_workers: Optional[int] = None,
     ) -> Graph:
         """Generate a knowledge graph from input text or messages.
 
@@ -180,6 +181,7 @@ class KGGen:
                 processed on its own (entities, then relations), with no further chunking; input_data
                 and chunk_size are then ignored. The graph records, for every entity and relation,
                 the ids of the chunks it was extracted from (Graph.entity_sources / relation_sources).
+            max_workers: (efkg) chunks processed in parallel with `chunks=` (default: ThreadPoolExecutor's)
 
         Returns:
             Graph: Generated knowledge graph
@@ -254,7 +256,7 @@ class KGGen:
             relations = set()
             entity_sources = {}
             relation_sources = {}
-            with ThreadPoolExecutor() as executor:
+            with ThreadPoolExecutor(max_workers=max_workers) as executor:
                 future_to_id = {
                     executor.submit(_process, chunk["text"], self.lm): chunk["id"]
                     for chunk in chunks
