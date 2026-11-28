@@ -39,7 +39,10 @@ class DeduplicateList:
         # singularize each token when it looks like a plural noun
         tokens = []
         for tok in text.split():
-            sing = self.inflect_engine.singular_noun(tok)
+            try:
+                sing = self.inflect_engine.singular_noun(tok)
+            except Exception:  # efkg: inflect rejects some tokens (e.g. "state--of--the--art"); keep them as they are
+                sing = False
             tokens.append(sing if isinstance(sing, str) and sing else tok)
         return " ".join(tokens).strip()
 
