@@ -167,6 +167,7 @@ class KGGen:
         no_dspy: bool = False,
         chunks: Optional[List[Dict[str, str]]] = None,
         max_workers: Optional[int] = None,
+        failed_chunks: Optional[Dict[str, List[str]]] = None,
     ) -> Graph:
         """Generate a knowledge graph from input text or messages.
 
@@ -182,6 +183,9 @@ class KGGen:
                 and chunk_size are then ignored. The graph records, for every entity and relation,
                 the ids of the chunks it was extracted from (Graph.entity_sources / relation_sources).
             max_workers: (efkg) chunks processed in parallel with `chunks=` (default: ThreadPoolExecutor's)
+            failed_chunks: (efkg) pass a dict to accept model answers without any text (dspy: KeyError 'text')
+                with `chunks=`: that step ("entities" / "relations") counts as empty and is recorded here as
+                {chunk id: [step, ...]}. Any other error is still raised. Default: raised too.
 
         Returns:
             Graph: Generated knowledge graph
@@ -248,6 +252,37 @@ class KGGen:
                 )
                 return entities, relations
 
+        def _process_chunk(chunk, lm):
+            # efkg: like _process, but an answer without text gives an empty, recorded step
+            kwargs = dict(
+                use_litellm_prompt=no_dspy,
+                model=self.model,
+                api_key=self.api_key,
+                api_base=self.api_base,
+                temperature=temperature if temperature is not None else self.temperature,
+            )
+            steps = []
+            entities, relations = [], []
+            with dspy.context(lm=lm):
+                try:
+                    entities = get_entities(chunk["text"], is_conversation, **kwargs)
+                except KeyError as e:
+                    if e.args != ("text",):
+                        raise
+                    steps.append("entities")
+                if not steps:  # relations need the entities
+                    try:
+                        relations = get_relations(
+                            chunk["text"], entities, is_conversation=is_conversation, **kwargs
+                        )
+                    except KeyError as e:
+                        if e.args != ("text",):
+                            raise
+                        steps.append("relations")
+            if steps:
+                failed_chunks[chunk["id"]] = steps
+            return entities, relations
+
         entity_sources = None
         relation_sources = None
         if chunks is not None:
@@ -258,7 +293,11 @@ class KGGen:
             relation_sources = {}
             with ThreadPoolExecutor(max_workers=max_workers) as executor:
                 future_to_id = {
-                    executor.submit(_process, chunk["text"], self.lm): chunk["id"]
+                    (
+                        executor.submit(_process, chunk["text"], self.lm)
+                        if failed_chunks is None
+                        else executor.submit(_process_chunk, chunk, self.lm)
+                    ): chunk["id"]
                     for chunk in chunks
                 }
                 for future in as_completed(future_to_id):
